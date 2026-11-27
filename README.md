@@ -19,6 +19,23 @@ Instead of shipping pre-patched proprietary ROM binaries that break on every OS 
 
 ---
 
+## Why POCO F6 Cannot Do SAT Out-of-the-Box (And How This Module Forces It)
+
+Hardware-wise, the **Snapdragon 8s Gen 3 (`SM8635`) ISP** and Qualcomm's **CamX / CHI Multi-Camera Framework (`MCX`)** on the POCO F6 (`peridot`) are **100% capable of real-time dual-sensor logical SAT** (`0.6×` Ultrawide IMX355 ↔ `1×` Main IMX882 ↔ `2×+`).
+
+However, Xiaomi intentionally locked out native SAT on POCO F6 (product segmentation vs flagship Xiaomi series) across **6 separate software/HAL layers**. If even **one** of these 6 locks remains intact, SAT either fails to initialize, crashes the camera HAL, or stays hidden in the UI. This module systematically unlocks all 6:
+
+| Layer | Stock POCO F6 Limitation (Why SAT Fails) | How This Module Unlocks It |
+| :--- | :--- | :--- |
+| **1. Logical Camera Table**<br>(`libchxlogicalcameratable.so`) | Logical back camera `roleId 60` (`0x3c`) only allocates a **4-byte (`1 × int32`)** physical sensor list containing `{63}` (Main IMX882 only). Ultrawide (`roleId 62` / `0x3e`) is deliberately excluded, so Camera2 cannot switch lenses inside one logical session. | **`patch-logtable`** patches the ARM64 allocation instruction from `mov w0, #0x4` → `mov w0, #0x8` (8 bytes = 2 sensors) and rewrites the table body to populate **`{63, 62}`** (Main + Ultrawide) under `roleId 60`. |
+| **2. Missing CHI Transition Node**<br>(`/odm/lib64/camera/components/`) | `com.xiaomi.node.smooth_transition.so` is omitted from POCO F6's `/odm` partition. When the CHI topology tries to build a SAT multi-cam pipeline, node loading fails and the session aborts. | **`customize.sh`** clones the ROM's own ABI-matched Qualcomm **`com.qti.node.dummysat.so`** as `com.xiaomi.node.smooth_transition.so`, allowing the CHI SAT graph to instantiate cleanly. |
+| **3. CamX & Overlap Configs**<br>(`camxoverridesettings.txt`,<br>`proj_overlap_config.json`) | Stock overrides leave MFL/SAT zoom buttons disabled and floor `minDigitalZoomVideo` at `1.0` (blocking `0.6×` in video). `proj_overlap_config.json` also lacks the `2560x1920` overlap stream entry needed for dual-sensor handoff. | **`patch-camx`** enables `enableMFL=TRUE`, `enableSatZoomingButton=TRUE`, `minDigitalZoomVideo=0.6`, prepends `0.6:` to `satZoomButton`, and **`patch-overlap`** inserts `2560x1920` into `proj_overlap_config.json`. |
+| **4. AnchorSync Buffer Check**<br>(`libchifeature2.so`,<br>`com.qti.chi.override.so`) | Because Main (IMX882) and Ultrawide (IMX355) have different native sensor resolutions, `ChiFeature2Base::PopulateVirtualBufferNegotiationOptions` computes `mul w25, w20, w21; mul w24, w19, w26; cmp w25, w24; b.hi <bad_dims>` and rejects the SAT stream with `"Bad dimensions"`. | **`patch-anchorsync`** locates that exact ARM64 sequence (with a register-agnostic fallback for different compiler builds) and replaces `b.hi <bad_dims>` with **`NOP` (`0xD503201F`)**, letting buffer negotiation succeed across mismatched sensors. |
+| **5. MFL Cold-Start & >10× State Bug**<br>(`com.qualcomm.mcx.policy.mfl.so`) | With dual-sensor logical SAT forced on, Qualcomm's `OnGetRecommendedStateDefault()` leaves `cam2` unprimed on initial frames `0..3` (causing a solid-color/green glitch on `1×` cold start) and mishandles active-sensor state above `10×` zoom. | **`patch-mfl-prime`** parses the ELF64 executable `PT_LOAD` segment, hooks `str wV, [xB, #0x168]`, and branches to an injected ARM64 **code cave** that inspects `pFrameNumber` on the stack to prime `cam2` during frames `0..3` and stabilize `>10×` zoom. |
+| **6. Xiaomi Camera App Gate**<br>(`com.android.camera` DEX + `system.prop`) | Even after the HAL fully supports SAT, Xiaomi's Camera APK hardcodes `DataItemFeature.isSupportedOpticalZoom() == false` for `peridot`, keeping Photo SAT disabled in the app. | **`system.prop`** sets `camera.sat.enabled=1`, and **`patch-camera-apk`** surgically patches `isSupportedOpticalZoom()Z` inside the installed APK's `classes*.dex` (including R8-obfuscated HyperOS 3/4 Camera 6.6 builds) to return `true`. |
+
+---
+
 ## How the Module Works
 
 ```
