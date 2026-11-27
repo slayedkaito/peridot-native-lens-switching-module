@@ -1,0 +1,14 @@
+# Build intermediates
+build_zoom_ui/
+src/zoom_ui/build/
+src/zoom_ui/dex_out/
+*.class
+*.o
+
+# Packaged release archives (uploaded to GitHub Releases)
+*.zip
+*.apk
+
+# OS / Editor
+.DS_Store
+Thumbs.db
